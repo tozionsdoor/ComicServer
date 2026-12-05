@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';  // Uint8List/debugPrint を提供
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'firebase_signaling.dart';
+import 'sdp_media.dart';
 
 /// WebRTC P2P接続を管理し、データチャネルを使ってAPIリクエストをPC側に転送する。
 /// 接続後はローカルHTTPプロキシサーバー(127.0.0.1:port)を立ち上げ、
@@ -83,7 +84,21 @@ class WebRtcService {
 
       // Offer 作成 → ICE収集完了まで待ってから送信（候補をSDPに埋め込む非トリクル方式。
       // ポーリング型シグナリングではトリクルの利点が無く、候補取りこぼしも防げる）
-      final offer = await _pc!.createOffer();
+      //
+      // 引数なしの createOffer は flutter_webrtc の defaultSdpConstraints
+      // (OfferToReceiveAudio/Video = true)が使われ、offerに recvonly の
+      // m=audio と m=video が付く。サーバーは「DataChannelだけのofferでなければ
+      // アプリ以外からのもの」と見て黙って捨てるので(manga_server_app.py の
+      // _offer_is_datachannel_only、v1.2.2で追加)、v1.2.2以降P2Pは一度も
+      // 繋がっていなかった(server.logは11-23以降「映像/音声を含むofferを拒否」
+      // が4件、「新セッション」は0件)。映像も音声も使わないので要らないと明示する。
+      final offer = await _pc!.createOffer(<String, dynamic>{
+        'mandatory': {
+          'OfferToReceiveAudio': false,
+          'OfferToReceiveVideo': false,
+        },
+        'optional': <dynamic>[],
+      });
       await _pc!.setLocalDescription(offer);
       try {
         await gatheringDone.future.timeout(const Duration(seconds: 10));
@@ -91,6 +106,19 @@ class WebRtcService {
 
       // 収集後の完全なSDP（候補埋め込み済み）を送信
       final fullOffer = await _pc!.getLocalDescription() ?? offer;
+
+      // それでも食い違っていたら送らない。送ってもサーバーは捨てるだけで、
+      // こちらは来ない答えを待ち続け、呼び出し元が打ち切るまで動けなくなる。
+      final sdp = fullOffer.sdp ?? '';
+      if (!offerIsDataChannelOnly(sdp)) {
+        final kinds = mediaKindsIn(sdp);
+        final why =
+            kinds.isEmpty ? 'DataChannelが無い' : '${kinds.join("/")}が混ざる';
+        debugPrint('[WebRTC] offerは$whyので送らない');
+        await _cleanup();
+        return null;
+      }
+
       await signaling.sendOffer(sessionId, fullOffer);
 
       // PCサーバーからのAnswerを待つ（候補はSDPに埋め込み済み）
