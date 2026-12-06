@@ -253,6 +253,10 @@ class _FileLoggingQueue(queue.Queue):
 LOG_PATH = _app_dir() / "server.log"
 _log_queue: _FileLoggingQueue = _FileLoggingQueue(LOG_PATH)
 
+# 画面のログ欄に残す行数の上限。入れっぱなしで稼働している間ずっと溜まり続けていた
+# （ログファイルには全部残るし、「ログを開く」から読める）。
+LOG_BOX_LINES = 300
+
 # ─── 読書を最優先にするバックグラウンド一時停止（初回キャッシュが読書を邪魔しない） ──
 # 背景のキャッシュ生成（表紙プリロード・本文先読み）が、フォアグラウンドのページ取得と
 # 同じディスク／CPU／(RARの)サブプロセスを奪い合うと、初回の大量キャッシュ中は読書が
@@ -925,7 +929,7 @@ def _preload_covers_bg(book_ids: list[str]) -> None:
                     new_failed[bid] = key
             done += 1
             if done % 100 == 0 or done == total:
-                _log_queue.put(f"[キャッシュ] {done}/{total} 冊完了")
+                _log_queue.put_file_only(f"[キャッシュ] {done}/{total} 冊完了")
         if new_failed:
             ids = sorted(new_failed)
             more = f" ほか{len(ids) - 20}冊" if len(ids) > 20 else ""
@@ -1084,7 +1088,8 @@ def _warm_book_cache(bid: str) -> None:
         finally:
             if af is not None:
                 af.close()
-        _log_queue.put(f"[キャッシュ] 本文先読み完了: {info.get('title','')[:30]} ({len(pages)}p)")
+        _log_queue.put_file_only(
+            f"[キャッシュ] 本文先読み完了: {info.get('title','')[:30]} ({len(pages)}p)")
     finally:
         with _warming_lock:
             _warming.discard(bid)
@@ -1200,7 +1205,7 @@ def _discovery_responder() -> None:
     except OSError as e:
         _log_queue.put(f"[発見] UDP {DISCOVERY_PORT} を確保できません: {e}")
         return
-    _log_queue.put(f"[発見] LAN自動発見を待機中（UDP {DISCOVERY_PORT}）")
+    _log_queue.put_file_only(f"[発見] LAN自動発見を待機中（UDP {DISCOVERY_PORT}）")
     while True:
         try:
             data, addr = sock.recvfrom(1024)
@@ -1444,9 +1449,12 @@ def _check_auth(request: Request) -> str:
         or request.query_params.get("token", "")
         or request.cookies.get("ms_token", "")
     )
-    if supplied and _find_device_by_token(supplied):
+    found = _find_device_by_token(supplied) if supplied else None
+    if found:
         _clear_auth_failures(ip)
-        return "ok"
+        # 戻り値は認証に使われた端末の名前（接続ログに「誰が」を出すため）。
+        # 使わない呼び出し側は今までどおり受け取って捨ててよい。
+        return str(found[1].get("name", ""))
 
     blocked_for = _is_blocked(ip)
     if blocked_for:
@@ -2288,13 +2296,18 @@ def _conn_type(ip: str) -> str:
     return "LAN"
 
 @api.get("/api/status")
-def status(request: Request, _: str = Depends(_check_auth)):
+def status(request: Request, who: str = Depends(_check_auth)):
     ip  = _client_ip(request)
     conn_type = _conn_type(ip)
     # Firebaseとは無関係なローカルログ（接続種別が変わった時だけ記録。スパム防止）。
-    if _http_conn_log.get(ip) != conn_type:
-        _http_conn_log[ip] = conn_type
-        _log_queue.put(f"[HTTP] 接続: {ip} ({conn_type})")
+    # 「誰が繋いだのか」が分かるように端末名も出す。IPだけでは分からない
+    # （携帯回線のIPv4は繋ぎ直すたびに変わるし、家の外からは1つのIPに何台も相乗りする）。
+    # 控えの鍵を (IP, 端末名) にしたので、同じIPから別の端末が来れば1行出る一方、
+    # 同じ端末が毎秒ポーリングしても増えない。
+    if _http_conn_log.get((ip, who)) != conn_type:
+        _http_conn_log[(ip, who)] = conn_type
+        label = f"端末「{who}」 " if who else ""
+        _log_queue.put(f"[HTTP] 接続: {label}{ip} ({conn_type})")
     # 外からの要求がここまで届いたことをログファイルにだけ残す。
     # 「外から繋がらない」時、原因は要求が届いたかどうかで分かれる。届いていれば
     # ルーターの転送は生きていて、アプリが待ち切れずに諦めた（resolveBaseUrl は
@@ -2410,7 +2423,8 @@ def book_cover(bid: str, _: str = Depends(_check_auth)):
         key = f"{type(e).__name__}:{str(e)[:80]}"
         if key not in _cover_errors:
             _cover_errors.add(key)
-            _log_queue.put(f"[WARN] 表紙取得失敗 ({info.get('title','')[:30]}): {e}")
+            _log_queue.put_file_only(
+                f"[WARN] 表紙取得失敗 ({info.get('title','')[:30]}): {e}")
         return Response(_placeholder_jpeg(), media_type="image/jpeg")
 
 @api.get("/api/books/{bid}/pages/{n}")
@@ -2555,7 +2569,7 @@ def _reauth(auth: dict) -> bool:
     tok = _firebase_anon_signin(auth["api_key"])
     if tok:
         auth["token"] = tok
-        _log_queue.put("[WebRTC] トークンを再認証しました")
+        _log_queue.put_file_only("[WebRTC] トークンを再認証しました")
         return True
     return False
 
@@ -2958,14 +2972,16 @@ async def _run_peer_async(session_id: str, offer_sdp: str,
             db_url, f"rooms/{room_id}/sessions/{session_id}/answer",
             {"sdp": pc.localDescription.sdp, "type": "answer"}, auth,
         ))
-        _log_queue.put(f"[WebRTC] Answer送信完了: {session_id[:8]}")
+        _log_queue.put_file_only(f"[WebRTC] Answer送信完了: {session_id[:8]}")
 
         # データチャネルを待つ
         dc_ready = asyncio.Event()
 
         @pc.on("datachannel")
         def on_datachannel(channel):
-            _log_queue.put(f"[WebRTC] P2P接続確立: {session_id[:8]}")
+            # 繋がった事実は画面に1行だけ出したい。ここではまだ相手が分からないので
+            # ファイルに留め、端末名の分かる下の行（最初のリクエストで出る）を画面へ出す。
+            _log_queue.put_file_only(f"[WebRTC] P2P接続確立: {session_id[:8]}")
             dc_ready.set()
             device_logged = False
 
@@ -2981,8 +2997,10 @@ async def _run_peer_async(session_id: str, offer_sdp: str,
                         return
                     if not device_logged:
                         device_logged = True
+                        # P2Pが繋がったことを画面に出す唯一の行（1接続につき1回）。
+                        # 誰が繋いだのかが分かるのはここだけなので、これは画面に残す。
                         _log_queue.put(
-                            f"[WebRTC] {session_id[:8]}: {_device_label_for_message(message)}"
+                            f"[WebRTC] P2P接続: {_device_label_for_message(message)}"
                         )
                 asyncio.create_task(_process())
 
@@ -3089,7 +3107,7 @@ async def _signaling_loop_async(api_key: str, db_url: str, room_id: str, gen: in
                 continue
 
             if sid == "__reauth__":
-                _log_queue.put("[WebRTC] Firebase token期限切れ、再認証中...")
+                _log_queue.put_file_only("[WebRTC] Firebase token期限切れ、再認証中...")
                 reauth_needed = True
                 break
             if sid == "__error__":
@@ -3106,7 +3124,7 @@ async def _signaling_loop_async(api_key: str, db_url: str, room_id: str, gen: in
             # サーバー停止中にアプリが書いた古いoffer(ゾンビ)は応答せず破棄する。
             ts = _push_id_time_ms(sid)
             if ts is not None and time.time() * 1000 - ts > 90_000:
-                _log_queue.put(f"[WebRTC] 古いセッションを破棄: {sid[:8]}")
+                _log_queue.put_file_only(f"[WebRTC] 古いセッションを破棄: {sid[:8]}")
                 _signaling_beat("古いセッション削除中")
                 await loop.run_in_executor(None, lambda s=sid: _fb_delete_retry(
                     db_url, f"rooms/{room_id}/sessions/{s}", auth))
@@ -3118,7 +3136,7 @@ async def _signaling_loop_async(api_key: str, db_url: str, room_id: str, gen: in
                 await loop.run_in_executor(None, lambda s=sid: _fb_delete_retry(
                     db_url, f"rooms/{room_id}/sessions/{s}", auth))
                 continue
-            _log_queue.put(
+            _log_queue.put_file_only(
                 f"[WebRTC] 新セッション: {sid[:8]}  接続元: {_offer_origin(offer_sdp)}")
             asyncio.create_task(
                 _run_peer_async(sid, offer_sdp, db_url, room_id, auth, loop)
@@ -3166,7 +3184,7 @@ def _signaling_thread_main(gen: int = 0) -> None:
         _signaling_running = False
         return
 
-    _log_queue.put(f"[WebRTC] シグナリング開始 (room: {room_id[:8]}…)")
+    _log_queue.put_file_only(f"[WebRTC] シグナリング開始 (room: {room_id[:8]}…)")
     # 世代ごとに新しいイベントループ（＝新しい既定エグゼキュータ）で回す。固まった世代の
     # ワーカーを使い切っていても、張り直した世代は巻き込まれない。
     loop = asyncio.new_event_loop()
@@ -3399,7 +3417,7 @@ _upnp_lease_fixed: bool = False
 _UPNP_FALLBACK_LEASE = 3600
 _upnp_lease_only: bool = False      # ルーターが無期限を断ったので期限付きで登録中（毎分延長する）
 _upnp_lock = threading.Lock()       # 開放（監視スレッド）と後始末（停止・終了時）がすれ違わないように
-_http_conn_log: dict[str, str] = {}          # IP → 直前の接続種別（種別が変わった時だけログ）
+_http_conn_log: dict[tuple[str, str], str] = {}   # (IP, 端末名) → 直前の接続種別（変わった時だけログ）
 _ext_hit_log: dict[str, float] = {}          # 外部IP → 最後に「到達」を書いた時刻（time.monotonic）
 _EXT_HIT_LOG_INTERVAL = 60.0                 # 同じ端末は60秒に1行まで（pingで埋め尽くさない）
 
@@ -4029,7 +4047,8 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
             probed = True
             gw = _pcp_gateway_ip(url)
             if gw:
-                _log_queue.put(f"[IPv4] PCP: ルーター {gw}:5351 へ MAP リクエスト送信中...")
+                _log_queue.put_file_only(
+                    f"[IPv4] PCP: ルーター {gw}:5351 へ MAP リクエスト送信中...")
                 pcp_ext_ip, pcp_port = _pcp_map(gw, internal_ip, port)
                 if pcp_port:
                     chosen = pcp_port
@@ -4618,7 +4637,15 @@ class _QueueHandler(logging.Handler):
             msg = record.getMessage()
             if '" 200' in msg or '" 304' in msg or 'favicon.ico' in msg:
                 return  # 正常アクセス・faviconは表示しない
-        _log_queue.put(f"[{record.levelname}] {record.getMessage()}")
+        # リクエスト1本1本の行（アクセスログの404/403など）と uvicorn 自身の起動
+        # メッセージは画面には出さない。外から覗かれた404が数本流れるだけで、本当に
+        # 見たい行が押し出される。後から追うのには要るのでファイルには残す。
+        # 警告以上は画面に出す（ASGIの例外=500は uvicorn.error が ERROR で渡して
+        # くるので、落ちた時は従来どおり画面に出る）。
+        if record.levelno >= logging.WARNING:
+            _log_queue.put(f"[{record.levelname}] {record.getMessage()}")
+        else:
+            _log_queue.put_file_only(f"[{record.levelname}] {record.getMessage()}")
 
 _q_handler = _QueueHandler()
 _q_handler.setLevel(logging.INFO)
@@ -5313,11 +5340,11 @@ class App(tk.Tk):
                 n = len(_books)
                 self._log(f"スキャン済み: {n} 冊")
 
-            self._log("[DEBUG] TLS証明書確認中...")
+            self._log_detail("[DEBUG] TLS証明書確認中...")
             fp = ensure_tls_cert()
-            self._log(f"  cert fingerprint: {fp[:16]}…")
+            self._log_detail(f"  cert fingerprint: {fp[:16]}…")
 
-            self._log("[DEBUG] UvicornThread 作成中...")
+            self._log_detail("[DEBUG] UvicornThread 作成中...")
             host = _config.get("host", "0.0.0.0")
             port = _config.get("port", 8765)
             cert = str(CERT_PATH)
@@ -5333,15 +5360,15 @@ class App(tk.Tk):
                 listen_host = "0.0.0.0"
                 self._log("[安全] 外部からの直接接続を止めているため、IPv4（LAN）だけで待ち受けます")
             _server_thread = _UvicornThread(listen_host, port, cert, key)
-            self._log("[DEBUG] start() 呼び出し...")
+            self._log_detail("[DEBUG] start() 呼び出し...")
             _server_thread.start()
-            self._log("[DEBUG] start() 完了")
+            self._log_detail("[DEBUG] start() 完了")
 
             start_discovery_responder()   # LAN自動発見の応答を開始
             start_webrtc_signaling()      # WebRTC P2Pシグナリングを開始（Firebase未設定なら即終了）
             start_ipv6_monitor()          # IPv6監視 + Firebase登録 + UPnP自動開放
 
-            self._log("[DEBUG] IPアドレス取得中...")
+            self._log_detail("[DEBUG] IPアドレス取得中...")
             ip  = get_local_ip()
             url = f"https://{ip}:{port}"
             self.after(0, lambda: self._status_lbl.configure(
@@ -5405,7 +5432,7 @@ class App(tk.Tk):
         port  = _config.get("port", 8765)
         token = _browser_token()
         webbrowser.open(f"https://127.0.0.1:{port}/?token={token}")
-        self._log("ブラウザでビューワーを開きました")
+        self._log_detail("ブラウザでビューワーを開きました")
 
     # ── 閉じる / 最小化 / システムトレイ ──────────────────────────────────────
     def _make_tray_image(self):
@@ -5464,7 +5491,7 @@ class App(tk.Tk):
             self._tray = pystray.Icon("MangaServer", self._make_tray_image(),
                                       "MangaServer", menu)
             threading.Thread(target=self._tray.run, daemon=True).start()
-        self._log("システムトレイに格納しました（トレイアイコンから復帰）")
+        self._log_detail("システムトレイに格納しました（トレイアイコンから復帰）")
 
     def _show_update(self, tag: str) -> None:
         """新しい版があることをヘッダーとトレイ通知で知らせる。"""
@@ -5702,16 +5729,27 @@ class App(tk.Tk):
     def _log(self, msg: str) -> None:
         _log_queue.put(msg)
 
+    def _log_detail(self, msg: str) -> None:
+        """ログファイルにだけ書く（画面のログ欄には出さない）。
+        起動のたびに流れる経過や、見れば分かる報告はこちらへ。"""
+        _log_queue.put_file_only(msg)
+
     def _poll_log(self) -> None:
+        msgs: list[str] = []
         try:
             while True:
-                msg = _log_queue.get_nowait()
-                self._log_box.configure(state=tk.NORMAL)
-                self._log_box.insert(tk.END, msg + "\n")
-                self._log_box.see(tk.END)
-                self._log_box.configure(state=tk.DISABLED)
+                msgs.append(_log_queue.get_nowait())
         except queue.Empty:
             pass
+        if msgs:
+            self._log_box.configure(state=tk.NORMAL)
+            self._log_box.insert(tk.END, "\n".join(msgs) + "\n")
+            # Textは末尾に必ず改行を1つ持つので、行数は末尾の位置より1少ない
+            over = int(self._log_box.index("end-1c").split(".")[0]) - 1 - LOG_BOX_LINES
+            if over > 0:
+                self._log_box.delete("1.0", f"{over + 1}.0")
+            self._log_box.see(tk.END)
+            self._log_box.configure(state=tk.DISABLED)
         self.after(100, self._poll_log)
 
 
