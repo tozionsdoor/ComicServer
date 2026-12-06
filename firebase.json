@@ -4,7 +4,9 @@
     "ignore": [
       "firebase.json",
       "**/.*",
-      "**/node_modules/**"
+      "**/node_modules/**",
+      "**/_unmasked_originals/**",
+      "**/Thumbs.db"
     ]
   }
 }
