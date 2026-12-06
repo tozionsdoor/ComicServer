@@ -6,6 +6,9 @@
 「他人のものになった」と読むと、覚えている外部ポートを捨てて別のポートへ移り、
 伝言板が書き換わって外出先のアプリが経路を取り直しになる。
 曖昧な答えで動かないことを確かめるための試験。
+転送は無期限（リース0）で一度だけ登録するので、ルーターが「その登録は無い」と
+明言しない限り巡回では1文字も書かない。その境目もここで固定している
+（リース0そのものの検証は test_upnp_lease.py）。
 
     python scripts/test_upnp_table_read.py
 
@@ -92,13 +95,13 @@ class Router:
                 for a, b in self.calls if a == "DeletePortMapping"]
 
 
-def run(r, prev=PREV, fresh_done=True):
+def run(r, prev=PREV):
     """1巡回ぶん走らせ、(戻り値, 選ばれた外部ポート, ログ) を返す。"""
     mod._upnp_soap = r.soap
     mod._upnp_v4.clear(); mod._upnp_v4.update({"url": "http://r/ctl", "stype": "urn:svc"})
     mod._upnp_abandoned.clear()
-    mod._upnp_fresh_add_done = fresh_done
-    mod._upnp_permanent_only = False
+    mod._upnp_lease_only = False   # 無期限を受け付けるルーターとして
+    mod._upnp_lease_fixed = True   # 起動後1回の書き換えは済んだものとして
     mod._upnp_fail_streak = 0
     mod._upnp_ever_opened = True
     mod._upnp_last_conflict_note = ""
@@ -136,7 +139,7 @@ check("前回ポートを維持する", chosen == PREV, f"chosen={chosen}")
 check("外部IPv4を広告し続ける", ret == "118.3.207.166", f"ret={ret!r}")
 check("見捨てない", PREV not in mod._upnp_abandoned, str(mod._upnp_abandoned))
 check("占有ログを出さない", not any("使用中" in x for x in logs), str(logs))
-check("別ポートを登録しない", r.added() == [PREV], str(r.added()))
+check("何も書かない（曖昧な答えで書くと表が揺れる）", r.added() == [], str(r.added()))
 check("削除しない", r.deleted() == [], str(r.deleted()))
 
 print("2) 自分の行だけ空行で返り、後ろは正常に713で終端")
@@ -148,7 +151,7 @@ ret, chosen, logs = run(r)
 check("前回ポートを維持する", chosen == PREV, f"chosen={chosen}")
 check("見捨てない", PREV not in mod._upnp_abandoned, str(mod._upnp_abandoned))
 check("占有ログを出さない", not any("使用中" in x for x in logs), str(logs))
-check("別ポートを登録しない", r.added() == [PREV], str(r.added()))
+check("何も書かない（曖昧な答えで書くと表が揺れる）", r.added() == [], str(r.added()))
 
 print("3) フォルト終端の直前に空行が1行（終端の印か抜けか区別できない）")
 r = Router(specific=lambda p: BLANK,
@@ -202,7 +205,8 @@ r = Router(specific=lambda p: row(p, IP, 9999, MYDESC),
            generic=lambda i: PLEX[i] if i < 2 else fault(713))
 ret, chosen, logs = run(r)
 check("同じポートを使う", chosen == PREV, f"chosen={chosen}")
-check("古い登録を消してから入れる", r.deleted() == [PREV], str(r.deleted()))
+check("消さずに上書きAddで直す", r.deleted() == [] and r.added() == [PREV],
+      f"del={r.deleted()} add={r.added()}")
 
 print("10) 審査用(8786)の登録を自分のものと誤認しない（desc前方一致にしない）")
 r = Router(specific=lambda p: row(p, IP, 8786, f"{mod._UPNP_MAP_DESC}:8786"),

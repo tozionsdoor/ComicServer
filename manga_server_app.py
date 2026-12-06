@@ -3306,12 +3306,27 @@ _external_ipv4: str = ""                      # 直近に確認したグロー�
 _external_ipv4_port: int = 0                  # UPnPで開けた外部ポート（内部ポートと異なる場合あり。0=未開放）
 _upnp_v4: dict = {"url": "", "stype": ""}     # 探索済みWAN接続サービスのキャッシュ（再SSDP回避）
 _upnp_cleanup_done: bool = False              # 起動後1回限りの古いArcHiveマッピング削除が済んだか
-_upnp_fresh_add_done: bool = False           # 起動直後の Delete→新規Add（ルーターの転送状態リセット）が済んだか
-# ポート転送の期限（秒）。毎分の監視で延長するので動いている間は閉じず、アプリが落ちたり
-# PCの電源が切れたりしても最長1時間でルーターが自分で閉じる（以前は永続=0で、使わなく
-# なった後も穴が残り続けた）。
-_UPNP_LEASE = 3600
-_upnp_permanent_only: bool = False  # ルーターが期限付きを断った（NTT系PR-400NE等は725）ので永続で登録中
+# 起動後1回だけ「残っている期限付きの登録を無期限へ書き換える」のを済ませたか。
+# 前の版（毎分延長していた版）やクラッシュが残した期限付きの行は、もう延長しないので
+# 黙って切れる。切れてから入れ直しても直るが、その数十秒は外から繋がらないので、
+# 最初に書き換えてしまう。1プロセス1回に限っているのは、リース0を無視して期限を
+# 付け続けるルーターがあっても毎分書くことにならないようにするため。
+_upnp_lease_fixed: bool = False
+# 転送はリース0（無期限）で一度だけ登録する。毎分の延長をやめたのは、延長そのものが
+# ルーターの表から行を消す原因側だったから。MovieServer側の実測（2026-12-06）では、
+# 無期限で置いて一切触らない行は8時間半で一度も欠けず、同じ時間に入れ直している行は
+# MovieServerが15回、ArcHiveの2行が6回/5回消えた。期限の残りが606秒あると答えた20秒後に
+# 同じ内容の再Addが718で断られ、その20秒後に行が消えたのも観測している。
+# つまりこの表は「読むのは安全、書くと揺れる」。だから書くのは(1)新しく登録する時
+# (2)ルーターが「その登録は無い」と明言した時 (3)起動後1回の無期限への書き換え、だけ。
+# 無期限で残る穴は、サーバー停止・アプリ終了（_upnp_close_ipv4）と
+# アンインストール（--uninstall-cleanup）で自分で消す。
+#
+# 下は「無期限を受け付けないルーター」向けの保険。その機種に限っては延長が要るので、
+# _upnp_lease_only が立っている間だけ従来どおり毎分入れ直す（消滅の危険は承知のうえで、
+# 延長しなければ必ず切れるので仕方がない）。
+_UPNP_FALLBACK_LEASE = 3600
+_upnp_lease_only: bool = False      # ルーターが無期限を断ったので期限付きで登録中（毎分延長する）
 _upnp_lock = threading.Lock()       # 開放（監視スレッド）と後始末（停止・終了時）がすれ違わないように
 _http_conn_log: dict[str, str] = {}          # IP → 直前の接続種別（種別が変わった時だけログ）
 _ext_hit_log: dict[str, float] = {}          # 外部IP → 最後に「到達」を書いた時刻（time.monotonic）
@@ -3540,12 +3555,15 @@ def _upnp_mape_slots(internal_ip: str, port: int):
 def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
     """UPnP IGD(v1) でIPv4ポートを自動開放し、ルーターのグローバルIPv4を返す。
     グローバルIPv4が無い（CGN/MAP-E回線）・ルーター非対応・設定OFF なら空文字。
-    毎回呼ぶことでポートマッピングのリースも更新される。失敗してもサーバーは動き続ける。
+    毎回呼ぶのは転送が消えていないかを読んで確かめるためで、登録は無期限なので書き直さない。
+    失敗してもサーバーは動き続ける。
 
-    維持の判定はAddPortMappingの応答（成功 or 718）だけで行い、照会（GetSpecific/表の列挙）は
-    「別の機器/アプリに取られていないか」を見るためだけに使う。PR-400NEは照会の答えが当てにならず、
-    照会結果で維持を判定すると外部ポートが数分おきに入れ替わり続けるため。"""
-    global _external_ipv4, _external_ipv4_port, _upnp_fresh_add_done, _upnp_last_conflict_note
+    照会（GetSpecific/表の列挙）の役目は2つだけ。「別の機器/アプリに取られていないか」と
+    「ルーターが本当にその登録を持っていないか」。持っている（mine）なら何も書かない。
+    答えが無い（unknown）時も書かない。PR-400NEは登録済みの転送を照会で見失うことがあり、
+    それを「ポートを失った」と受け取って書きに行くと、自分で消滅を呼び込むうえ、
+    外部ポートが数分おきに入れ替わって外出先のアプリが追従できなくなる。"""
+    global _external_ipv4, _external_ipv4_port, _upnp_lease_fixed, _upnp_last_conflict_note
     global _upnp_fail_streak, _upnp_ever_opened, _upnp_probe_cooldown_until, _upnp_last_fail_note
     if not _config.get("upnp_ipv4_open", True) or _support_state.get("blocked"):
         # 設定でOFFにされた／安全装置が働いた。開けていた転送があれば消す
@@ -3623,31 +3641,38 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                 f"<NewPortMappingDescription>{my_desc}</NewPortMappingDescription>"
                 f"<NewLeaseDuration>{lease}</NewLeaseDuration>")
 
-        def _del(ext_port: int) -> None:
-            tbl["at"] = 0.0
-            _upnp_soap(
-                url, stype, "DeletePortMapping",
-                "<NewRemoteHost></NewRemoteHost>"
-                f"<NewExternalPort>{ext_port}</NewExternalPort>"
-                "<NewProtocol>TCP</NewProtocol>")
+        # ここに DeletePortMapping の口は置かない。この機種は削除が他の機器の登録まで
+        # 巻き込んで消すので、巡回から消せる道があってはいけない。消すのは持ち主確認付きの
+        # _upnp_delete_if_mine を通る2か所だけ（サーバー停止・アプリ終了と、
+        # アンインストール時の掃除）。転送先が古い自分の登録は上書きAddで直る。
 
-        def _add_leased(ext_port: int):
-            """期限付きで登録（延長）し、フォルトを返す（None=成功、718=既に登録あり）。
-            期限付きを断るルーター（725）では永続(0)で登録し、以降は最初から永続で登録する。
-            永続の登録はサーバー停止・アプリ終了時（_upnp_close_ipv4）と
-            アンインストール時（--uninstall-cleanup）に自分で消す。"""
-            global _upnp_permanent_only
-            lf = None
-            if not _upnp_permanent_only:
-                lf = _upnp_fault(_add(ext_port, _UPNP_LEASE))
-                if lf is None or lf[0] == "718":
-                    return lf
+        def _add_perm(ext_port: int):
+            """リース0（無期限）で登録し、フォルトを返す（None=成功、718=既に登録あり）。
+
+            呼ぶのは「新しく登録する時」「ルーターがその登録は無いと明言した時」
+            「起動後1回だけ期限付きを無期限へ書き換える時」の3か所だけ。同じ内容の再Addは
+            ルーターの表を揺らして行を消す引き金になる（_upnp_lease_fixed の上の説明）。
+            無期限の登録はサーバー停止・アプリ終了時（_upnp_close_ipv4）と
+            アンインストール時（--uninstall-cleanup）に自分で消す。
+
+            無期限を断るルーターでは期限付きで登録し、以降はその機種として延長を続ける
+            （_upnp_lease_only）。IGD v1 は 0 を無期限と定めているが、v2系の機種には
+            上限付きに丸めたり断ったりするものがある。"""
+            global _upnp_lease_only
+            if _upnp_lease_only:
+                return _upnp_fault(_add(ext_port, _UPNP_FALLBACK_LEASE))
             f = _upnp_fault(_add(ext_port, 0))
-            if f is None and lf is not None and lf[0] == "725":
-                _upnp_permanent_only = True
-                _log_queue.put("[IPv4] UPnP: ルーターが期限付きの登録を受け付けないため、永続で登録しました"
-                               "（サーバーの停止・終了時に自分で消します）")
-            return f
+            if f is None or f[0] == "718":
+                return f
+            lf = _upnp_fault(_add(ext_port, _UPNP_FALLBACK_LEASE))
+            if lf is None or lf[0] == "718":
+                _upnp_lease_only = True
+                _log_queue.put(
+                    f"[IPv4] UPnP: ルーターが無期限の登録を受け付けないため"
+                    f"(code={f[0]} {f[1]})、{_UPNP_FALLBACK_LEASE // 60}分の期限付きで登録し、"
+                    "以後は毎分延長し続けます")
+                return lf
+            return f  # どちらも断られた。理由は無期限の方のフォルトで報せる
 
         def _entry(ext_port: int):
             """個別照会の結果を（状態, 登録内容）で返す。
@@ -3683,6 +3708,7 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                 "port": _upnp_g1(chk, "NewInternalPort"),
                 "enabled": _upnp_g1(chk, "NewEnabled"),
                 "desc": _upnp_g1(chk, "NewPortMappingDescription"),
+                "lease": _upnp_g1(chk, "NewLeaseDuration"),
             })
 
         def _table():
@@ -3799,17 +3825,15 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                 _note_conflict(ext_port)
                 return (False, None, "占有")
             if who == "mine":
-                _add_leased(ext_port)  # リース延長（冪等）
-                if _owner(ext_port) == "other":
-                    _upnp_abandoned.add(ext_port)
-                    return (False, None, "占有")
+                # もうこのサーバーに転送されている。無期限なので延長は要らず、
+                # 同じ内容の再Addは消滅の引き金になるので何も書かない。
+                if _upnp_lease_only:
+                    _add_perm(ext_port)  # 無期限を受け付けないルーターだけは延長が要る
                 return (True, None, "")
-            if who == "stale":
-                try:
-                    _del(ext_port)  # 自分の古い登録（説明文完全一致・同じ機器）なので作り直す
-                except Exception:
-                    pass
-            f = _add_leased(ext_port)
+            # stale（説明文が完全一致で同じ機器宛ての、自分の古い登録）でも Delete はしない。
+            # この機種は DeletePortMapping が他の機器の登録まで巻き込んで消す。相手が自分なので
+            # 同じ外部ポートへの上書きAddは718にならず、それだけで転送先は直る。
+            f = _add_perm(ext_port)
             if f and f[0] == "718":
                 # 衝突と言うが登録は見えない（RemoteHost指定付きの登録やMAP-Eの許可帯外）。
                 # 奪いにいかず次の候補へ。
@@ -3841,22 +3865,28 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                 _upnp_abandoned.add(prev)
                 _note_conflict(prev)
                 attempts.append(f"{prev}=占有")
+            elif who in ("mine", "unknown"):
+                # ルーターが持っている（mine）、または答えなかった（unknown）。
+                # どちらも何も書かない。無期限なので延長は要らず、答えが曖昧なだけで
+                # 書きに行くと自分で消滅を呼び込む。
+                chosen = prev
+                if who == "mine":
+                    _upnp_fail_streak = 0
+                if _upnp_lease_only:
+                    _add_perm(prev)      # 無期限を受け付けないルーターだけは延長が要る
+                elif who == "mine" and not _upnp_lease_fixed:
+                    # 前の版やクラッシュが残した期限付きを無期限へ（起動後1回だけ）。
+                    _upnp_lease_fixed = True
+                    left = (_entry(prev)[1] or {}).get("lease", "")
+                    if left.isdigit() and int(left) > 0:
+                        _log_queue.put_file_only(
+                            f"[IPv4] UPnP: 外部ポート {prev} の登録に期限が {left} 秒"
+                            "残っていたので、無期限に書き換えます（以後は延長しません）")
+                        _add_perm(prev)
             else:
-                # 起動直後のみ Delete→新規Add でルーターの転送状態を強制リセットする
-                # （PR-400NEはlease=0の登録でも、制御接続が切れた後に内部で転送を
-                # 無効化することがある）。自分の登録と確かめられた時だけ。他人のは消さない。
-                # 自分の古い登録（内部ポート変更後など）は転送先が違うので毎回作り直す。
-                if not _upnp_fresh_add_done:
-                    _upnp_fresh_add_done = True
-                    do_del = who in ("mine", "stale")
-                else:
-                    do_del = who == "stale"
-                if do_del:
-                    try:
-                        _del(prev)
-                    except Exception:
-                        pass
-                f = _add_leased(prev)
+                # free / stale ＝ ルーターが「その登録は無い」と答えた。ここが書く場所。
+                # stale でも Delete はしない（上書きAddで足りる。_try_open の説明と同じ）。
+                f = _add_perm(prev)
                 if f is None or f[0] == "718":
                     # 通った、または「既に登録がある」。他人のものでないことは上で確かめた。
                     chosen = prev
@@ -4003,8 +4033,10 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                 _log_queue.put(f"[IPv4] UPnP: 外部ポートを {prev} から {chosen} に変更しました"
                                "（アプリ側は伝言板経由で新しいポートを受け取ります）")
                 # 古い方の登録はここでは消さない。PR-400NE では DeletePortMapping が
-                # 他のエントリまで巻き込んで消すことがある。期限付きなら1時間で閉じ、
-                # 永続しか受け付けないルーターでもアンインストール時の掃除で消える。
+                # 他のエントリまで巻き込んで消すことがある。無期限で登録しているので
+                # 残るが、サーバー停止・アプリ終了（_upnp_close_ipv4）と
+                # アンインストール時の掃除（説明文で表を走査する）で消える。ポートを
+                # 替えるのは占有された時くらいになったので、残るのは高々1つ2つ。
             _config["upnp_external_port"] = chosen   # 次回最優先で試す（外部ポートの安定化）
             save_config(_config)                      # 再起動後もポートを記憶
 
@@ -4063,7 +4095,10 @@ def _upnp_close_ipv4(timeout: float = 5.0) -> None:
     他のArcHiveやPlexなら一時的で済む。穴を残し続けるほうを重く見て、終了時に1回だけ消す。"""
     if not _upnp_lock.acquire(timeout=timeout):
         _log_queue.put("[IPv4] UPnP: ポート開放の処理中だったため、転送の削除を見送りました"
-                       f"（期限付きなら最長{_UPNP_LEASE // 60}分で閉じます）")
+                       + (f"（期限付きの登録なので最長{_UPNP_FALLBACK_LEASE // 60}分で閉じます）"
+                          if _upnp_lease_only else
+                          "（無期限の登録なのでルーターには残ります。"
+                          "次の起動で引き継ぐか、アンインストール時に消します）"))
         return
     try:
         _upnp_release_mapping()
