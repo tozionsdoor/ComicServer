@@ -131,13 +131,17 @@ class _StartScreenState extends State<_StartScreen> {
       // Firebase には monitor スレッドが60秒ごとに最新値を書き込んでいるので常に新鮮。
       if (roomId.isNotEmpty) {
         final host = await FirebaseSignaling.readServerHost(roomId);
+        // 伝言板が読めた＝サーバーの今の答え。空で来た道は忘れる
+        // (saveAdvertisedRoutes)。読めなかった時はここへ来ないので前の値が残る。
         if (host != null) {
           final fv6 = (host['ipv6'] ?? '').toString();
           final fv4 = (host['ipv4'] ?? '').toString();
           final fp4 = (host['ipv4_port'] as num?)?.toInt() ?? 0;
-          if (fv6.isNotEmpty) { ipv6 = fv6; await prefs.setString('ipv6', fv6); }
-          if (fv4.isNotEmpty) { ipv4Global = fv4; await prefs.setString('ipv4_global', fv4); }
-          if (fp4 > 0) { ipv4Port = fp4; await prefs.setInt('ipv4_port', fp4); }
+          ipv6       = fv6.isEmpty ? null : fv6;
+          ipv4Global = fv4.isEmpty ? null : fv4;
+          ipv4Port   = fp4;
+          await saveAdvertisedRoutes(prefs,
+              ipv6: fv6, ipv4Global: fv4, ipv4Port: fp4);
         }
       }
       final candidates = buildCandidates(
@@ -152,13 +156,11 @@ class _StartScreenState extends State<_StartScreen> {
             turnUsername: turnUser, turnCredential: turnCred,
             certFingerprint: certFingerprint);
         api.getConnectionInfo().then((info) async {
-          if (info == null) return;
-          final v6 = (info['ipv6'] ?? '').toString();
-          if (v6.isNotEmpty) await prefs.setString('ipv6', v6);
-          final g4 = (info['ipv4_global'] ?? '').toString();
-          if (g4.isNotEmpty) await prefs.setString('ipv4_global', g4);
-          final p4 = (info['ipv4_port'] as num?)?.toInt() ?? 0;
-          if (p4 > 0) await prefs.setInt('ipv4_port', p4);
+          if (info == null) return;   // 取れないのは「道が無い」ではない
+          await saveAdvertisedRoutes(prefs,
+              ipv6:       (info['ipv6'] ?? '').toString(),
+              ipv4Global: (info['ipv4_global'] ?? '').toString(),
+              ipv4Port:   (info['ipv4_port'] as num?)?.toInt() ?? 0);
         });
         await _finish('接続しました', () => ShelfScreen(api: api));
         return;
@@ -183,13 +185,11 @@ class _StartScreenState extends State<_StartScreen> {
               turnUsername: turnUser, turnCredential: turnCred,
               certFingerprint: certFingerprint);
           api.getConnectionInfo().then((info) async {
-            if (info == null) return;
-            final v6 = (info['ipv6'] ?? '').toString();
-            if (v6.isNotEmpty) await prefs.setString('ipv6', v6);
-            final g4 = (info['ipv4_global'] ?? '').toString();
-            if (g4.isNotEmpty) await prefs.setString('ipv4_global', g4);
-            final p4 = (info['ipv4_port'] as num?)?.toInt() ?? 0;
-            if (p4 > 0) await prefs.setInt('ipv4_port', p4);
+            if (info == null) return;   // 取れないのは「道が無い」ではない
+            await saveAdvertisedRoutes(prefs,
+                ipv6:       (info['ipv6'] ?? '').toString(),
+                ipv4Global: (info['ipv4_global'] ?? '').toString(),
+                ipv4Port:   (info['ipv4_port'] as num?)?.toInt() ?? 0);
           });
           await _finish('P2Pで接続しました', () => ShelfScreen(api: api));
           return;

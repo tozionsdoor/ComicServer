@@ -38,9 +38,10 @@ Future<void> _saveCurrentServer(
   await prefs.setString('url',   url);
   await prefs.setString('token', token);
   await prefs.setString('cert_fingerprint', meta.certFingerprint);
-  await prefs.setString('ipv6',             meta.ipv6);
-  await prefs.setString('ipv4_global',      meta.ipv4Global);
-  await prefs.setInt('ipv4_port',           meta.ipv4Port);
+  // 外からの道は空で来たら消す（空文字で残すと、知らせるのをやめた道を
+  // 端末が覚え続ける元になる）。履歴の方は空文字のままでよい。
+  await saveAdvertisedRoutes(prefs,
+      ipv6: meta.ipv6, ipv4Global: meta.ipv4Global, ipv4Port: meta.ipv4Port);
   await prefs.setString('room_id',          meta.roomId);
   await SavedConnectionsStore.upsert(url, token,
       certFingerprint: meta.certFingerprint,
@@ -334,12 +335,16 @@ class _LoginScreenState extends State<LoginScreen> {
       final g4  = (info['ipv4_global'] ?? '').toString();
       final p4  = (info['ipv4_port'] as num?)?.toInt() ?? 0;
       final rid = (info['room_id'] ?? '').toString();
+      // 道(ipv6/ipv4_global/ipv4_port)はサーバーの答えをそのまま採る。
+      // 空＝「今その道は使うな」なので前の値を残さない（残すと、画面で
+      // 「IPv6アドレスを端末に知らせる」を切っても端末が覚え続ける）。
+      // 証明書と部屋IDは性質が違うので空なら前の値を残す。
       await _saveCurrentServer(pr, url, token, (
         certFingerprint:
             used.certFingerprint.isNotEmpty ? used.certFingerprint : fp,
-        ipv6:       v6.isNotEmpty  ? v6  : used.ipv6,
-        ipv4Global: g4.isNotEmpty  ? g4  : used.ipv4Global,
-        ipv4Port:   p4 > 0         ? p4  : used.ipv4Port,
+        ipv6:       v6,
+        ipv4Global: g4,
+        ipv4Port:   p4,
         roomId:     rid.isNotEmpty ? rid : used.roomId,
       ));
     });

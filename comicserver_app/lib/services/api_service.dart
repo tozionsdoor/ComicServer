@@ -5,6 +5,7 @@ import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/foundation.dart';   // ValueNotifier
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/book.dart';
 import 'firebase_signaling.dart';
 import 'http_pinned_client.dart';
@@ -594,4 +595,45 @@ List<String> buildCandidates({
     add('https://$ipv4Global:$port');
   }
   return list;
+}
+
+/// サーバーが知らせてきた「外からの道」を保存に写す。**空で来たら消す。**
+///
+/// [buildCandidates]と対になっている。あちらが「保存してある道を試す」側、
+/// こちらが「保存する道を決める」側。
+///
+/// 以前は中身が空でない時だけ上書きしていたので、サーバーが知らせるのを
+/// やめた道を端末がいつまでも覚えていた。画面で「IPv6アドレスを端末に
+/// 知らせる」を切ってもアプリはIPv6で繋がり続け、IPv4だけの試験ができな
+/// かった(MovieServerで2026-12-06に判明)。アプリの保存設定なのでAndroidの
+/// 「キャッシュを削除」では消えず、「ストレージを消去」だと端末トークンまで
+/// 消えて承認のやり直しになる。つまり利用者には直せない。
+///
+/// だからサーバーの答えをそのまま写す。空＝「今その道は使うな」なので消す。
+/// 一時的に空だった時(UPnPの開放が落ちていた等)も、起動時は候補を組む前に
+/// 伝言板を読み直すので取り戻せる。覚え続ける害の方が大きい。
+///
+/// **答えが取れなかった時は呼ばないこと。** 取れない(伝言板が読めない、
+/// connection-infoが失敗)のは「道が無い」ではないので、前の値を残す。
+Future<void> saveAdvertisedRoutes(
+  SharedPreferences prefs, {
+  required String ipv6,
+  required String ipv4Global,
+  required int ipv4Port,
+}) async {
+  if (ipv6.isEmpty) {
+    await prefs.remove('ipv6');
+  } else {
+    await prefs.setString('ipv6', ipv6);
+  }
+  if (ipv4Global.isEmpty) {
+    await prefs.remove('ipv4_global');
+  } else {
+    await prefs.setString('ipv4_global', ipv4Global);
+  }
+  if (ipv4Port > 0) {
+    await prefs.setInt('ipv4_port', ipv4Port);
+  } else {
+    await prefs.remove('ipv4_port');
+  }
 }
