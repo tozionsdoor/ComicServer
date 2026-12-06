@@ -1189,25 +1189,60 @@ def _is_outside_lan(host: str) -> bool:
     return ip.is_global
 
 
+def _ipv6_direct_blocked(host: str) -> bool:
+    """「IPv6アドレスを端末に知らせる」を切っている間、LANの外からIPv6で届いた直結を断つか。
+
+    知らせるのをやめても待ち受けは続くので、一度アドレスを覚えたアプリはそのまま
+    IPv6で繋がってしまう。設定の説明は「切ると外からの接続はIPv4(UPnP)経由か
+    P2Pフォールバックだけになります」と言っているのに、実際はIPv6で繋がり続けていた
+    （IPv4だけの試験ができない）。アプリ側も知らせなくなった道を忘れるように直すが、
+    既に配ってある版でも説明どおりになるよう、ここでも断る。
+
+    IPv4射影IPv6(::ffff:a.b.c.d)はIPv4として届いたものなので断らない。
+    """
+    if _config.get("report_ipv6", True):
+        return False
+    try:
+        ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv6Address) and not ip.ipv4_mapped
+
+
 class _DirectBlockMiddleware:
-    """安全装置が働いている間、LANの外から直接届いたHTTPを断る（403）。
-    ポート開放とアドレスの広告は監視スレッドが止めるが、IPv6はルーターの設定次第で
-    直接届いてしまうので、ここでも断る。WebRTC経由（プロセス内で処理）、LAN内、
-    127.0.0.1（Cloudflareトンネル等）は通す。"""
+    """LANの外から直接届いたHTTPを、理由があるときだけ断る。WebRTC経由（プロセス内で
+    処理）、LAN内、127.0.0.1（Cloudflareトンネル等）は通す。
+
+    断る理由と番号（上から順に見る）:
+      - 安全装置が働いている間は403。ポート開放とアドレスの広告は監視スレッドが
+        止めるが、IPv6はルーターの設定次第で直接届いてしまうので、ここでも断る。
+      - 「IPv6を知らせる」を切っている間、IPv6で届いたものは503
+        （_ipv6_direct_blocked）。403にしないのは、403が認証や安全装置と紛れる
+        ため。503なら経路が死んだと見てアプリが次の候補へ進む。IPv4で届いたもの
+        とP2Pはそのまま通る。
+    """
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and _support_state.get("blocked"):
+        if scope.get("type") == "http":
             client = scope.get("client")
             if client and _is_outside_lan(str(client[0])):
-                body = b'{"error":"direct access is disabled on this server version"}'
-                await send({"type": "http.response.start", "status": 403,
-                            "headers": [(b"content-type", b"application/json"),
-                                        (b"content-length", str(len(body)).encode()),
-                                        (b"connection", b"close")]})
-                await send({"type": "http.response.body", "body": body})
-                return
+                status = 0
+                body = b""
+                if _support_state.get("blocked"):
+                    status = 403
+                    body = b'{"error":"direct access is disabled on this server version"}'
+                elif _ipv6_direct_blocked(str(client[0])):
+                    status = 503
+                    body = b'{"error":"IPv6 direct access is turned off"}'
+                if status:
+                    await send({"type": "http.response.start", "status": status,
+                                "headers": [(b"content-type", b"application/json"),
+                                            (b"content-length", str(len(body)).encode()),
+                                            (b"connection", b"close")]})
+                    await send({"type": "http.response.body", "body": body})
+                    return
         await self.app(scope, receive, send)
 
 
