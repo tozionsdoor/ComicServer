@@ -3630,36 +3630,88 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
             return f
 
         def _entry(ext_port: int):
-            """個別照会でその外部ポートの登録内容を返す。None = 無い/答えなかった。"""
+            """個別照会の結果を（状態, 登録内容）で返す。
+
+            'ok'     = 登録がある（内容を返す）
+            'gone'   = ルーターが 714（NoSuchEntryInArray）で「その登録は無い」と
+                       明言した。これは信じてよい
+            'unsure' = 答えが無い／別のフォルト／中身が空の正常応答。
+                       有るか無いか分からない
+
+            714 だけを「無い」と信じる。この機種（PR-400NE系）は「その登録は無い」を
+            フォルトではなく中身が空の正常応答で返すことがあり、しかも生きている登録を
+            個別照会で見失うこともある。空応答を登録として読むと「転送先が空＝他人のもの」
+            と判定してしまい、覚えている外部ポートを猶予なしで捨てて
+            「別の機器/アプリが使用中です」まで画面に出す（実際に起きていた）。
+            曖昧な答えは unsure に落とし、表の全件列挙に判断を委ねる。"""
             chk = _upnp_soap(
                 url, stype, "GetSpecificPortMappingEntry",
                 "<NewRemoteHost></NewRemoteHost>"
                 f"<NewExternalPort>{ext_port}</NewExternalPort>"
                 "<NewProtocol>TCP</NewProtocol>")
-            if not chk or _upnp_fault(chk) is not None:
-                return None
-            return {
-                "client": _upnp_g1(chk, "NewInternalClient"),
+            if not chk:
+                return ("unsure", None)
+            f = _upnp_fault(chk)
+            if f is not None:
+                # 714 = NoSuchEntryInArray（その登録は無い）。それ以外は分からない。
+                return ("gone", None) if f[0] == "714" else ("unsure", None)
+            client = _upnp_g1(chk, "NewInternalClient")
+            if not client:
+                return ("unsure", None)
+            return ("ok", {
+                "client": client,
                 "port": _upnp_g1(chk, "NewInternalPort"),
                 "enabled": _upnp_g1(chk, "NewEnabled"),
                 "desc": _upnp_g1(chk, "NewPortMappingDescription"),
-            }
+            })
 
         def _table():
-            """ルーターのポートマッピング表を全件読む。読めなければ None。"""
+            """ルーターのポートマッピング表を全件読む。読めなければ None。
+
+            **終端まで読めなかった表は返さない（None）。** 途中で止まった表を
+            「表の全部」だと思うと、まだ読んでいない位置にある自分の登録が
+            「無い」ことになり、生きている転送が消滅に化ける。この区別が無いと
+            後ろの方に並んでいる登録ほど誤って捨てられる（実機の表ではArcHiveの
+            2行がPlexより後ろに並んでいて、実際に6回/5回消えて見えた）。
+            **途中に空行が混ざった表も返さない。** 空行は終端の印にもなるし、
+            読めなかった行にもなる。区別が付かないので、終端の空行（3つ続いたもの）
+            以外を見たらその表には抜けがあると見なす。"""
             if tbl["rows"] is not None and time.monotonic() - float(tbl["at"]) < 20:
                 return tbl["rows"]
             rows: list = []
-            answered = False
+            # 「表を終端まで読み切れたか」。行が1つ読めたかどうかではない。
+            complete = False
+            blanks = 0     # 連続した空行の数（この機種は終端を空行で返すことがある）
+            holey = False  # 終端ではない空行＝読めなかった行の「抜け」を見たか
             for i in range(64):
                 chk = _upnp_soap(url, stype, "GetGenericPortMappingEntry",
                                  f"<NewPortMappingIndex>{i}</NewPortMappingIndex>")
                 if not chk:
-                    break            # 無応答。表は信用できない
-                if _upnp_fault(chk) is not None:
-                    answered = True  # 713/714 等＝表の終端。最後まで読めた
+                    # 列挙の途中でルーターが答えなくなった。ここまでの行を表の全部として
+                    # 返すと、後ろに居る登録が消えたことになる。読めなかった扱いにすれば
+                    # _owner() が 'unknown' を返し、何も動かない。
                     break
-                answered = True
+                if _upnp_fault(chk) is not None:
+                    # 713/714 等＝表の終端。ただし直前に空行が1〜2行あった場合は、
+                    # それが終端の印だったのか読めなかった行だったのか区別が付かない。
+                    if blanks:
+                        holey = True
+                    complete = True
+                    break
+                if not _upnp_g1(chk, "NewExternalPort"):
+                    # この機種は表の終端をフォルトではなく空の行で返すことがある。
+                    # 空行を登録として数えると表が嘘になるので行には積まない。
+                    # 数回続いたら終端と見なす（毎回64往復すると遅い）。
+                    blanks += 1
+                    if blanks >= 3:
+                        complete = True
+                        break
+                    continue
+                if blanks:
+                    # 空行の後に実在の行が来た＝あの空行は終端ではなく、読めなかった行。
+                    # 表の形は揃っていても抜けた位置の登録は「無い」ことになるので使わない。
+                    holey = True
+                blanks = 0
                 rows.append({
                     "ext": _upnp_g1(chk, "NewExternalPort"),
                     "proto": _upnp_g1(chk, "NewProtocol"),
@@ -3668,7 +3720,9 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
                     "enabled": _upnp_g1(chk, "NewEnabled"),
                     "desc": _upnp_g1(chk, "NewPortMappingDescription"),
                 })
-            tbl["rows"] = rows if answered else None
+            else:
+                complete = True  # 64件読み切り（この機種では起きないが表としては成立）
+            tbl["rows"] = rows if (complete and not holey) else None
             tbl["at"] = time.monotonic()
             return tbl["rows"]
 
@@ -3690,19 +3744,23 @@ def _upnp_open_ipv4(internal_ip: str, port: int) -> str:
             return "other"
 
         def _owner(ext_port: int) -> str:
-            """'mine'/'stale'/'other'/'free'/'unknown'（ルーターが答えなかった）。"""
-            e = _entry(ext_port)
-            if e is not None:
+            """'mine'/'stale'/'other'/'free'/'unknown'（ルーターが答えなかった）。
+            表が読めた時は表を正とし、714（そんな登録は無い）を信じるのは
+            表が読めなかった時だけ。"""
+            st, e = _entry(ext_port)
+            if st == "ok" and e is not None:
                 return _classify(e)
-            rows = _table()  # 個別照会が見失った。表の全件列挙で裏を取る
-            if rows is None:
-                return "unknown"
-            r = _row(ext_port)
-            return _classify(r) if r else "free"
+            rows = _table()  # 個別照会が答えない/見失った。表の全件列挙で裏を取る
+            if rows is not None:
+                r = _row(ext_port)
+                return _classify(r) if r else "free"
+            # 表も読めなかった。個別照会が714で「無い」と明言していたならそれは信じる
+            # （信じないと、消された登録を入れ直せないまま外から繋がらなくなる）。
+            return "free" if st == "gone" else "unknown"
 
         def _note_conflict(ext_port: int) -> None:
             global _upnp_last_conflict_note
-            e = _entry(ext_port) or _row(ext_port) or {}
+            e = _entry(ext_port)[1] or _row(ext_port) or {}
             msg = (f"[IPv4] UPnP: 外部ポート {ext_port} は別の機器/アプリ"
                    f"（{e.get('client', '?')}:{e.get('port', '?')}"
                    f" 説明={e.get('desc', '?')}）が使用中です。奪わずに別のポートを使います")
