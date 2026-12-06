@@ -112,6 +112,7 @@ CERT_PATH   = _TLS_DIR / "server.crt"
 KEY_PATH    = _TLS_DIR / "server.key"
 CACHE_DIR   = Path.home() / ".manga_server" / "cache"  # ローカルに保存（NAS越しI/O回避）
 PAGE_CACHE_DIR = CACHE_DIR / "pages"   # リサイズ済み本文ページのディスクキャッシュ
+COVER_FAILED_PATH = CACHE_DIR / "cover_failed.json"  # 表紙が取れなかった本の控え
 # 本文ページキャッシュの最大ファイル数（超過分は _trim_page_cache が削除）。
 # 実測: 本ページ 1枚 約175KB、サムネイル(?w=) 1枚 約8KB。
 # 10000 で概ね 1.7GB。旧型PCでも許容できる値としてここを既定にしている。
@@ -828,17 +829,75 @@ def scan_books(dirs: list[str]) -> int:
             _books[bid] = {"path": d, "title": d.name, "rel": _rel(root, d)}
     return len(_books)
 
+def _book_key(bid: str) -> str:
+    """本の中身が入れ替わったかを見分ける鍵。'更新日時:サイズ' を返す。読めなければ空。
+
+    book_id() は md5(パス) なので、同じ場所のファイルを差し替えてもIDは変わらない。
+    鍵を持たずに「取れなかった」だけを覚えると、差し替えて直した本を永久に
+    飛ばし続けることになる。
+    画像を直置きしたフォルダの本は、フォルダ自身の更新日時と中の画像の枚数を鍵にする
+    （フォルダの更新日時は、中のファイルを足した/消した/名前を変えた時に動く）。"""
+    info = _books.get(bid)
+    if not info:
+        return ""
+    p = info.get("path")
+    try:
+        if p.is_dir():
+            n = sum(1 for e in p.iterdir()
+                    if e.suffix.lower() in IMAGE_EXT and e.is_file())
+            return f"{p.stat().st_mtime}:d{n}"
+        st = p.stat()
+        return f"{st.st_mtime}:{st.st_size}"
+    except OSError:
+        return ""
+
+def _load_cover_failed() -> dict:
+    """前回表紙が取れなかった本の控えを読む。壊れていれば空として扱う。"""
+    if not COVER_FAILED_PATH.exists():
+        return {}
+    try:
+        data = json.loads(COVER_FAILED_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_cover_failed(failed: dict) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        COVER_FAILED_PATH.write_text(json.dumps(failed), encoding="utf-8")
+    except OSError:
+        pass   # 控えが書けないだけなら、次回また取り直しを試すだけで済む
+
 def _preload_covers_bg(book_ids: list[str]) -> None:
     """全表紙をディスクにキャッシュ保存。既存ファイルはスキップして途中再開できる。"""
     global _preloading
     total = len(book_ids)
     # ディレクトリを一括スキャンして set を作る（ファイルごとの exists() × N を避ける）
     cached_ids = {p.stem for p in CACHE_DIR.glob("*.jpg")} if CACHE_DIR.exists() else set()
-    uncached   = [bid for bid in book_ids if bid not in cached_ids]
-    skipped    = total - len(uncached)
+    # 「jpgが在るか」だけを見ると、表紙が取り出せない本（壊れた書庫、unrar無し、
+    # 画像が無い書庫、1ページ目が壊れたPDF）を起動ごとに開き直すことになる。
+    # 前回取れなかった本は、中身が変わっていない限り飛ばす。
+    failed_before = _load_cover_failed()
+    uncached: list[str] = []
+    keep_failed: dict[str, str] = {}
+    for bid in book_ids:
+        if bid in cached_ids:
+            continue
+        key = _book_key(bid)
+        if key and failed_before.get(bid) == key:
+            keep_failed[bid] = key   # 前回取れず、中身も変わっていない
+        else:
+            uncached.append(bid)
+    # ライブラリから消えた本と、別の道で表紙が取れた本は keep_failed に入らないので
+    # 控えから自然に落ちる（自己掃除）。
+    skipped = total - len(uncached) - len(keep_failed)
     if skipped:
         _log_queue.put(f"[キャッシュ] {skipped} 冊はキャッシュ済み（スキップ）")
-    done = skipped
+    if keep_failed:
+        _log_queue.put(f"[キャッシュ] {len(keep_failed)} 冊は前回表紙が取れなかったまま"
+                       "（スキップ。本を入れ替えれば取り直します）")
+    new_failed: dict[str, str] = {}
+    done = total - len(uncached)
     try:
         for bid in uncached:
             _bg_wait_while_active()   # 読書中は表紙生成を止めて読書を優先する
@@ -846,6 +905,7 @@ def _preload_covers_bg(book_ids: list[str]) -> None:
             if not info:
                 done += 1
                 continue
+            saved = False
             try:
                 if "pages" not in info:
                     info["pages"] = get_page_list(info["path"])
@@ -856,11 +916,22 @@ def _preload_covers_bg(book_ids: list[str]) -> None:
                     buf  = io.BytesIO()
                     img.save(buf, "JPEG", quality=80)
                     _cover_put(bid, buf.getvalue())
+                    saved = True
             except Exception:
                 pass
+            if not saved:
+                key = _book_key(bid)
+                if key:
+                    new_failed[bid] = key
             done += 1
             if done % 100 == 0 or done == total:
                 _log_queue.put(f"[キャッシュ] {done}/{total} 冊完了")
+        if new_failed:
+            ids = sorted(new_failed)
+            more = f" ほか{len(ids) - 20}冊" if len(ids) > 20 else ""
+            _log_queue.put_file_only(f"[キャッシュ] {len(ids)} 冊は表紙が取れなかった"
+                                     f"（本ID: {' '.join(ids[:20])}{more}）")
+        _save_cover_failed({**keep_failed, **new_failed})
         _log_queue.put(f"[キャッシュ] 完了 ({CACHE_DIR})")
     finally:
         _preloading = False
