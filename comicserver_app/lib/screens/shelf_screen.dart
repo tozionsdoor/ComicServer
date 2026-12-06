@@ -67,48 +67,82 @@ class _ShelfScreenState extends State<ShelfScreen> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  /// 接続先のPCサーバーが古い版なら「更新してください」を案内する。
-  /// 毎回出すとうるさいので、同じ接続先には1日1回まで。
+  /// PCサーバーの更新を端末にも知らせる。2通りある。
+  /// 1) アプリが知っている目安より古いサーバー → 「更新をお願いします」（1日1回まで）
+  /// 2) サーバー自身がGitHubで新しい版を見つけている → その版を知らせる（版ごとに1回）
+  /// 2)があるので、新しいサーバーが出る度にアプリを出し直す必要がない。
+  /// PCの窓を見ない運用（トレイに入れっぱなし）でも更新に気付けるようにするのが狙い。
   Future<void> _checkServerVersion() async {
     // 本棚の読み込みと取り合わないよう少し待ってから聞く。
     await Future.delayed(const Duration(seconds: 2));
     if (!mounted) return;
-    final version = await widget.api.getServerVersion();
-    if (!mounted || version == null) return;   // 判定できない時は何もしない
-    if (!ApiService.isServerOutdated(version)) return;
+    final status = await widget.api.getServerStatus();
+    if (!mounted || status == null) return;   // 判定できない時は何もしない
 
-    final key = 'server_update_notice_${widget.api.serverKey}';
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final last = prefs.getInt(key) ?? 0;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      if (now - last < const Duration(hours: 24).inMilliseconds) return;
-      await prefs.setInt(key, now);
-    } catch (_) {/* 保存できなくても案内は出す */}
+    if (ApiService.isServerOutdated(status.version)) {
+      if (!await _noticeDue('server_update_notice_${widget.api.serverKey}')) return;
+      if (!mounted) return;
+      final shown = status.version.isEmpty ? '古い版' : 'v${status.version}';
+      await _showNotice(
+        'PCサーバーの更新をお願いします',
+        '接続先のArcHive Server（PC）が$shownのままです。\n\n'
+        '安全のための修正を入れた新しい版'
+        '（v${ApiService.minRecommendedServerVersion}以降）が出ています。'
+        'PCで配布ページ（comicserver.web.app）から最新版をダウンロードし、'
+        '上書きインストールしてください。\n\n'
+        '本棚や端末の登録はそのまま引き継がれます。',
+      );
+      return;
+    }
+
+    // サーバーが自分で見つけた新しい版。同じ版は1回だけ知らせる。
+    final tag = status.newVersion;
+    if (tag.isEmpty) return;
+    if (!await _noticeDue('server_new_version_${widget.api.serverKey}', once: tag)) return;
     if (!mounted) return;
-
-    final shown = version.isEmpty ? '古い版' : 'v$version';
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('PCサーバーの更新をお願いします'),
-        content: Text(
-          '接続先のArcHive Server（PC）が$shownのままです。\n\n'
-          '安全のための修正を入れた新しい版'
-          '（v${ApiService.minRecommendedServerVersion}以降）が出ています。'
-          'PCで配布ページ（comicserver.web.app）から最新版をダウンロードし、'
-          '上書きインストールしてください。\n\n'
-          '本棚や端末の登録はそのまま引き継がれます。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
+    await _showNotice(
+      'PCサーバーに新しい版があります',
+      '接続先のArcHive Server（PC）が、新しい版 $tag を見つけました'
+      '（今は v${status.version}）。\n\n'
+      'PCのサーバーの窓に出ている黄色い知らせか、右上の「更新を確認」を押すと、'
+      'ダウンロードから入れ替えまで進みます。\n\n'
+      '本棚や端末の登録はそのまま引き継がれます。',
     );
   }
+
+  /// 同じ知らせを繰り返さないための覚え（接続先ごと）。
+  /// [once] を渡すとその値について1回だけ、渡さなければ1日1回まで true。
+  /// 覚えられなくても知らせは出す（うるさくなるだけで害は無い）。
+  Future<bool> _noticeDue(String key, {String? once}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (once != null) {
+        if (prefs.getString(key) == once) return false;
+        await prefs.setString(key, once);
+      } else {
+        final last = prefs.getInt(key) ?? 0;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (now - last < const Duration(hours: 24).inMilliseconds) return false;
+        await prefs.setInt(key, now);
+      }
+    } catch (_) {/* 保存できなくても案内は出す */}
+    return true;
+  }
+
+  /// OKだけの知らせ。
+  Future<void> _showNotice(String title, String body) => showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(title),
+          content: Text(body),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {

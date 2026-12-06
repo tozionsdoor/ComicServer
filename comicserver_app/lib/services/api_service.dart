@@ -480,19 +480,29 @@ class ApiService {
   /// これより古いPCサーバーには「更新してください」を案内する（安全のための修正が入った版）。
   static const minRecommendedServerVersion = '1.2.2';
 
-  /// 接続先サーバーの版を返す。認証後の /api/status に載る `server_version`。
-  /// 1.2.2より前のサーバーはこの項目を返さないので、その場合は空文字（＝旧版）。
+  /// 接続先サーバーの版と、サーバー自身が見つけた新しい版を返す。
+  /// 認証後の /api/status に載る `server_version` と `update_available`。
+  /// 1.2.2より前のサーバーは版を返さないので、その場合は空文字（＝旧版）。
+  /// `update_available` はサーバーがGitHubで見つけた版。これを読めば、
+  /// minRecommendedServerVersion を上げてアプリを出し直さなくても、
+  /// 端末が「PCに新しい版が出ている」ことに気付ける（載せないサーバーでは空）。
   /// 通信や解析に失敗した時は null（判定できない＝案内も出さない）。
-  Future<String?> getServerVersion() async {
+  Future<ServerStatus?> getServerStatus() async {
     try {
       final res = await _getWithRecovery('/api/status');
       if (res.statusCode != 200) return null;
-      final j = jsonDecode(res.body);
-      if (j is! Map) return null;
-      return (j['server_version'] ?? '').toString().trim();
+      return ServerStatus.parse(jsonDecode(res.body));
     } catch (_) {
       return null;
     }
+  }
+
+  /// サーバーから受け取った版の表記を、画面に出す前に削る。
+  /// 数字と点だけの短い表記（例 "v1.2.4"）以外は空＝何も知らせない。
+  static String sanitizeVersionTag(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty || s.length > 20) return '';
+    return RegExp(r'^v?[0-9]+(\.[0-9]+){0,3}$').hasMatch(s) ? s : '';
   }
 
   /// 版が空（旧サーバー）か、推奨版より古ければ true。
@@ -557,6 +567,31 @@ class ApiService {
     }
     throw Exception('Invalid response');
   }
+}
+
+/// /api/status から読む版の情報。
+class ServerStatus {
+  const ServerStatus({required this.version, required this.newVersion});
+
+  /// /api/status の答えから読む。形が違えば null（＝判定できない＝案内も出さない）。
+  /// 版の表記はどちらも [ApiService.sanitizeVersionTag] で削る。画面に出す値なので、
+  /// 数字と点だけの短い表記以外は信じない（削った結果が空の version は
+  /// [ApiService.isServerOutdated] が「旧版」と見るので、普通の案内に落ちる）。
+  static ServerStatus? parse(Object? body) {
+    if (body is! Map) return null;
+    return ServerStatus(
+      version: ApiService.sanitizeVersionTag(
+          (body['server_version'] ?? '').toString()),
+      newVersion: ApiService.sanitizeVersionTag(
+          (body['update_available'] ?? '').toString()),
+    );
+  }
+
+  /// 接続先サーバーの版。1.2.2より前のサーバーは名乗らないので空。
+  final String version;
+
+  /// サーバー自身がGitHubで見つけた新しい版（例 "v1.2.4"）。無ければ空。
+  final String newVersion;
 }
 
 /// 保存済み設定から接続候補URLを優先順に作る（重複は除去）。

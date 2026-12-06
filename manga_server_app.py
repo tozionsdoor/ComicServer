@@ -125,7 +125,7 @@ PAGE_CACHE_MAX = 10000
 # ─── 版とサポート期限 ───────────────────────────────────────────────────────────
 # このEXEの版。インストーラー(archive_setup.iss の AppVersion)と必ず揃える。
 # 起動時に GitHub の最新リリースと比べ、古ければ画面とトレイで知らせる。
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 # この版を作った日。リリースのたびに必ず更新する（APP_VERSION と一緒に）。
 # ここから _SUPPORT_GRACE_DAYS 日を過ぎ、support.json でも延長されていなければ、
 # 外部からの直接接続を自動で止める（_evaluate_support 参照）。
@@ -2326,6 +2326,11 @@ def status(request: Request, who: str = Depends(_check_auth)):
         "version": "1.0",
         # 認証後だけ返す（認証前の応答には版を出さない＝目印削減の方針を維持）。
         "server_version": APP_VERSION,
+        # サーバーがGitHubで見つけた新しい版（無ければ空）。アプリはこれを見て
+        # 「PCに新しい版があります」を出す＝アプリ側の目安（minRecommendedServerVersion）を
+        # 上げてアプリを出し直さなくても、端末が更新に気付ける。
+        # 中身を入れるのは start_update_check と _on_update_checked（要求の度に読む）。
+        "update_available": _update_latest,
     }
 
 @api.get("/api/books")
@@ -2826,7 +2831,9 @@ def _handle_dc_request(message: bytes | str) -> bytes:
             return _dc_response(req_id, 200, "application/json",
                                 json.dumps({"service": "comicserver", "version": "2.0",
                                             # 認証後だけ返す。アプリが「PCサーバーを更新して」を出す材料。
-                                            "server_version": APP_VERSION}).encode())
+                                            "server_version": APP_VERSION,
+                                            # サーバーが見つけた新しい版（無ければ空）。HTTP側と同じ。
+                                            "update_available": _update_latest}).encode())
 
         if req_type == "connection_info":
             return _dc_response(req_id, 200, "application/json",
@@ -5546,6 +5553,7 @@ class App(tk.Tk):
             pass
 
     def _on_update_checked(self, info, err: str) -> None:
+        global _update_latest
         tag = (info or {}).get("tag", "")
         if not tag:
             self._update_idle()
@@ -5557,10 +5565,12 @@ class App(tk.Tk):
                 webbrowser.open(_UPDATE_PAGE)
             return
         if _version_tuple(tag) <= _version_tuple(APP_VERSION):
+            _update_latest = ""          # 最新だった: アプリにも知らせない
             self._update_idle()
             messagebox.showinfo("更新を確認", f"お使いの v{APP_VERSION} が最新です。", parent=self)
             return
         self._update_tag = tag
+        _update_latest = tag             # 手で確認した時も端末が /api/status で気付けるように
         self._refresh_notice(notify=False)
         if not info.get("url"):
             self._update_idle()
