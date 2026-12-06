@@ -229,6 +229,12 @@ class _FileLoggingQueue(queue.Queue):
 
     def put(self, item, block=True, timeout=None):
         super().put(item, block, timeout)
+        self.put_file_only(item)
+
+    def put_file_only(self, item) -> None:
+        """ログファイルにだけ書く（GUIのログ欄には出さない）。
+        毎分のように出る記録を画面に流すと、肝心な行が流れて読めなくなる。
+        後から原因を調べるためだけの記録はこちらへ。"""
         try:
             line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {item}\n"
             with self._file_lock:
@@ -244,7 +250,7 @@ class _FileLoggingQueue(queue.Queue):
 
 
 LOG_PATH = _app_dir() / "server.log"
-_log_queue: queue.Queue = _FileLoggingQueue(LOG_PATH)
+_log_queue: _FileLoggingQueue = _FileLoggingQueue(LOG_PATH)
 
 # ─── 読書を最優先にするバックグラウンド一時停止（初回キャッシュが読書を邪魔しない） ──
 # 背景のキャッシュ生成（表紙プリロード・本文先読み）が、フォアグラウンドのページ取得と
@@ -2218,6 +2224,18 @@ def status(request: Request, _: str = Depends(_check_auth)):
     if _http_conn_log.get(ip) != conn_type:
         _http_conn_log[ip] = conn_type
         _log_queue.put(f"[HTTP] 接続: {ip} ({conn_type})")
+    # 外からの要求がここまで届いたことをログファイルにだけ残す。
+    # 「外から繋がらない」時、原因は要求が届いたかどうかで分かれる。届いていれば
+    # ルーターの転送は生きていて、アプリが待ち切れずに諦めた（resolveBaseUrl は
+    # 4秒で打ち切る）。届いていなければ転送が効いていない（この機種は表に行を
+    # 残したまま中で転送を止めることがある）。今までこの区別が付かなかった:
+    # 成功した要求はアクセスログに残らず（200は出ない）、上の「接続:」は接続種別が
+    # 変わった時だけなので、同じ端末では最初の1回しか出ない。
+    if conn_type in ("IPv4外部", "IPv6直結"):
+        _now = time.monotonic()
+        if _now - _ext_hit_log.get(ip, 0.0) >= _EXT_HIT_LOG_INTERVAL:
+            _ext_hit_log[ip] = _now
+            _log_queue.put_file_only(f"[外部] 到達: {ip} ({conn_type})")
     return {
         "books": len(_books),
         "unrar": UNRAR_AVAILABLE,
@@ -3296,6 +3314,8 @@ _UPNP_LEASE = 3600
 _upnp_permanent_only: bool = False  # ルーターが期限付きを断った（NTT系PR-400NE等は725）ので永続で登録中
 _upnp_lock = threading.Lock()       # 開放（監視スレッド）と後始末（停止・終了時）がすれ違わないように
 _http_conn_log: dict[str, str] = {}          # IP → 直前の接続種別（種別が変わった時だけログ）
+_ext_hit_log: dict[str, float] = {}          # 外部IP → 最後に「到達」を書いた時刻（time.monotonic）
+_EXT_HIT_LOG_INTERVAL = 60.0                 # 同じ端末は60秒に1行まで（pingで埋め尽くさない）
 
 
 def _is_global_ipv4(ip: str) -> bool:
