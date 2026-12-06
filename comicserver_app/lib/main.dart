@@ -31,21 +31,62 @@ void main() async {
   runApp(const ArcHiveApp());
 }
 
+/// 日本語の字形を選ばせるための言語札。
+///
+/// 画面の字が中国語（簡体字）の形になる原因。fontFamily の 'Roboto' は漢字を
+/// 持たないので、漢字は必ず端末側の代替フォントで描かれる。その選び方は文字に
+/// 付いた言語札を見ており、札が無いと Android は漢字の並びの先頭にある中国語の
+/// フォント（Noto Sans CJK SC）を使う。「直」「画」「骨」などは日中で形が違う
+/// ので、日本語の文なのに中国語の字になって見える（「IPv6直結」などの接続状態
+/// の表示で目に付く）。全ての文字様式に札を付けて日本語の形を選ばせる。
+const Locale _jaLocale = Locale('ja', 'JP');
+
+/// [TextTheme] の全様式に [_jaLocale] を付ける。
+/// Material の各部品（AppBarの題・ボタンの字・本文・小さな注記）はそれぞれ別の
+/// 様式を使うので、本文の1つだけに付けても他が中国語の形のまま残る。
+TextTheme _stampJapanese(TextTheme t) {
+  TextStyle? s(TextStyle? v) => v?.copyWith(locale: _jaLocale);
+  return TextTheme(
+    displayLarge: s(t.displayLarge),
+    displayMedium: s(t.displayMedium),
+    displaySmall: s(t.displaySmall),
+    headlineLarge: s(t.headlineLarge),
+    headlineMedium: s(t.headlineMedium),
+    headlineSmall: s(t.headlineSmall),
+    titleLarge: s(t.titleLarge),
+    titleMedium: s(t.titleMedium),
+    titleSmall: s(t.titleSmall),
+    bodyLarge: s(t.bodyLarge),
+    bodyMedium: s(t.bodyMedium),
+    bodySmall: s(t.bodySmall),
+    labelLarge: s(t.labelLarge),
+    labelMedium: s(t.labelMedium),
+    labelSmall: s(t.labelSmall),
+  );
+}
+
 class ArcHiveApp extends StatelessWidget {
   const ArcHiveApp({super.key});
 
   @override
   Widget build(BuildContext context) {
+    final base = ThemeData(
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFF89b4fa),
+        brightness: Brightness.dark,
+      ),
+      scaffoldBackgroundColor: const Color(0xFF1e1e2e),
+      fontFamily: 'Roboto',
+      // 'Roboto' に無い漢字の代替を日本語のフォントで名指しする。この名前で
+      // 引けない端末では黙って無視されるので、上の言語札が本命の手当て。
+      fontFamilyFallback: const ['Noto Sans CJK JP', 'Noto Sans JP'],
+    );
     return MaterialApp(
       title: 'ArcHive',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF89b4fa),
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: const Color(0xFF1e1e2e),
-        fontFamily: 'Roboto',
+      theme: base.copyWith(
+        textTheme: _stampJapanese(base.textTheme),
+        primaryTextTheme: _stampJapanese(base.primaryTextTheme),
       ),
       home: const _StartScreen(),
     );
