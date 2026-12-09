@@ -84,7 +84,7 @@
 
 ■ 作者への連絡先
 
-  作者: ArcHive
+  作者: zionsdoor（ArcHive）
   メール: to.zionsdoor@gmail.com
   不具合報告・要望（GitHub Issues）:
     https://github.com/tozionsdoor/ComicServer/issues
