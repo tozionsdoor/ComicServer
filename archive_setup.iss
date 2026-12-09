@@ -37,9 +37,13 @@ Name: "desktopicon"; Description: "デスクトップにショートカットを
 
 [Files]
 Source: "dist\ArcHiveServer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 利用者向け説明書。Vectorの掲載基準で「概要・作者連絡先・種別・動作環境・
+; インストール/アンインストール方法」を書いた文書の同梱が必須（2026-12-09に差し戻し）。
+Source: "readme.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{userprograms}\{#AppName} 説明書"; Filename: "{app}\readme.txt"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
@@ -73,3 +77,4 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall-cleanup"; Flags: runhi
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "ArcHive Server を起動する"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\readme.txt"; Description: "説明書（readme.txt）を開く"; Flags: shellexec nowait postinstall skipifsilent unchecked
