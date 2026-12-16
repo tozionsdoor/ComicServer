@@ -10,6 +10,8 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 /// あるため、ここだけで無限に回復し続けることはない。
 class CoverImage extends StatefulWidget {
   final String imageUrl;
+  /// 端末に保存する時の目印。URLは経路で変わるので、ApiService.coverCacheKey を渡す。
+  final String cacheKey;
   final Map<String, String> headers;
   final BaseCacheManager cacheManager;
   final BoxFit fit;
@@ -22,6 +24,7 @@ class CoverImage extends StatefulWidget {
   const CoverImage({
     super.key,
     required this.imageUrl,
+    required this.cacheKey,
     required this.headers,
     required this.cacheManager,
     required this.placeholder,
@@ -73,6 +76,7 @@ class _CoverImageState extends State<CoverImage> {
       // _attempt を含めることで失敗キャッシュを無効化し、その画像だけ再取得させる
       key: ValueKey('${widget.imageUrl}#$_attempt'),
       imageUrl: widget.imageUrl,
+      cacheKey: widget.cacheKey,
       httpHeaders: widget.headers,
       cacheManager: widget.cacheManager,
       fit: widget.fit,

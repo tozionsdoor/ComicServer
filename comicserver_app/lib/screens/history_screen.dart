@@ -238,8 +238,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     child: CoverImage(
                       key: ValueKey('cover_${id}_$_imgGen'),
                       imageUrl: widget.api.coverUrl(id),
+                      cacheKey: widget.api.coverCacheKey(id),
                       headers: widget.api.headers,
-                      cacheManager: widget.api.cacheManager,
+                      cacheManager: widget.api.coverCacheManager,
                       fit: BoxFit.cover,
                       width: double.infinity,
                       onGaveUp: _onImageError,

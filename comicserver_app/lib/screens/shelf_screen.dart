@@ -519,8 +519,9 @@ class _ShelfScreenState extends State<ShelfScreen> with WidgetsBindingObserver {
           .map((id) => CoverImage(
                 key: ValueKey('coverprev_${id}_$_imgGen'),
                 imageUrl: widget.api.coverUrl(id),
+                cacheKey: widget.api.coverCacheKey(id),
                 headers: widget.api.headers,
-                cacheManager: widget.api.cacheManager,
+                cacheManager: widget.api.coverCacheManager,
                 fit: BoxFit.cover,
                 onGaveUp: _onImageError,
                 placeholder: Container(color: const Color(0xFF313244)),
@@ -545,8 +546,9 @@ class _ShelfScreenState extends State<ShelfScreen> with WidgetsBindingObserver {
                 child: CoverImage(
                   key: ValueKey('cover_${book.id}_$_imgGen'),
                   imageUrl: widget.api.coverUrl(book.id),
+                  cacheKey: widget.api.coverCacheKey(book.id),
                   headers: widget.api.headers,
-                  cacheManager: widget.api.cacheManager,
+                  cacheManager: widget.api.coverCacheManager,
                   fit: BoxFit.cover,
                   width: double.infinity,
                   onGaveUp: _onImageError,

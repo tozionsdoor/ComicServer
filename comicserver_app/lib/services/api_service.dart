@@ -98,6 +98,16 @@ class ApiService {
   late final http.Client _client;
   late final CacheManager cacheManager;
 
+  /// 表紙専用の保存場所。ページ画像（[cacheManager]）とは分けてある。
+  ///
+  /// 以前は表紙もページも同じ2000件の枠に入っていたので、本を数冊読むと
+  /// 古い表紙から押し出され、本棚を開くたびにサーバーから取り直していた。
+  /// 表紙は1枚十数KB（200x280のJPEG）なので、1万件でも百数十MBで済む。
+  late final CacheManager coverCacheManager;
+
+  /// どのサーバーの表紙かを見分ける印（[coverCacheKeyFor]参照）。
+  late final String _serverKey;
+
   Future<bool>? _reconnectInFlight;   // 同時多発の繋ぎ直しを1本に集約
   StreamSubscription<Map<String, dynamic>>? _hostWatcher; // 直結アップグレード監視
   bool _upgrading = false;            // _onHostUpdate の多重実行防止
@@ -144,6 +154,15 @@ class ApiService {
       fileService: _TimeoutFileService(
           HttpFileService(httpClient: makePinnedClient(certFingerprint))),
     ));
+    coverCacheManager = CacheManager(Config(
+      'comicCoverCache',
+      stalePeriod: const Duration(days: 365),
+      maxNrOfCacheObjects: 10000,
+      fileService: _TimeoutFileService(
+          HttpFileService(httpClient: makePinnedClient(certFingerprint))),
+    ));
+    _serverKey = serverKeyFor(
+        certFingerprint: certFingerprint, primaryUrl: this.candidates.first);
     if (viaWebRtc) _startHostWatcher();
   }
 
@@ -154,6 +173,10 @@ class ApiService {
   Map<String, String> get headers => {'Authorization': _auth};
 
   String coverUrl(String bookId) => '$baseUrl/api/books/$bookId/cover';
+
+  /// 表紙を端末に保存する時の目印。URLではなく「どのサーバーの、どの本か」。
+  String coverCacheKey(String bookId) =>
+      coverCacheKeyFor(serverKey: _serverKey, bookId: bookId);
   String pageUrl(String bookId, int page) =>
       '$baseUrl/api/books/$bookId/pages/$page';
 
@@ -593,6 +616,31 @@ class ServerStatus {
   /// サーバー自身がGitHubで見つけた新しい版（例 "v1.2.4"）。無ければ空。
   final String newVersion;
 }
+
+/// サーバーを見分ける印。表紙の保存の目印（[coverCacheKeyFor]）に使う。
+///
+/// 証明書の指紋はサーバーごとに固有で、接続の経路（LANのIPv4／IPv6／
+/// グローバルIPv4／P2P）が変わっても同じなので第一候補にする。
+/// 指紋を持っていない古い接続だけ、保存してある接続先（buildCandidatesの
+/// 先頭＝ペアリングした時のURL。経路の競争では変わらない）で代わりにする。
+String serverKeyFor({required String certFingerprint, required String primaryUrl}) {
+  final fp = certFingerprint.replaceAll(':', '').trim().toLowerCase();
+  if (fp.isNotEmpty) return 'fp-$fp';
+  var u = primaryUrl.trim().toLowerCase().replaceAll(RegExp(r'/+$'), '');
+  if (u.startsWith('http://')) u = u.replaceFirst('http://', 'https://');
+  return 'url-$u';
+}
+
+/// 表紙を端末に保存する時の目印。
+///
+/// 以前は目印がURLそのもの（`https://<接続先>/api/books/<本ID>/cover`）だった。
+/// 家のWi-Fiでもアプリは LANのIPv4・IPv6・グローバルIPv4 を同時に試して先に
+/// 返ってきた方を使うので、起動ごとに勝つ経路が変わると URL も変わり、
+/// 端末に保存してある表紙が一枚も当たらず全部取り直していた。P2Pは毎回
+/// 手元の中継のポートが変わるので必ず外れていた。本IDはサーバー側で
+/// 書庫のパスから作る固定値なので、サーバーの印と組めば経路に依らない。
+String coverCacheKeyFor({required String serverKey, required String bookId}) =>
+    'cover|$serverKey|$bookId';
 
 /// 保存済み設定から接続候補URLを優先順に作る（重複は除去）。
 /// 1) primaryUrl（LAN直 / 手動。VPN接続中もLAN IPで到達できる）

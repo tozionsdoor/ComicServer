@@ -953,6 +953,27 @@ def start_preload() -> None:
 def _cover_path(bid: str) -> Path:
     return CACHE_DIR / f"{bid}.jpg"
 
+# 表紙を端末・ブラウザが聞き直さずに使ってよい期間（30日）。
+# 付けていなかった頃は、アプリ(flutter_cache_manager)が既定の7日で期限切れと見なし、
+# 7日ごとに全表紙を裏で取り直していた（NASのように遅いCPUだと、まだ持っていない
+# 表紙の取得と取り合いになる）。期限が切れた後も ETag で聞き直すので、変わって
+# いなければ 304（中身なし）で済む。private はトンネル等の共有キャッシュに
+# 載せないため。取れなかった時のグレー画像（_placeholder_jpeg）には付けない。
+_COVER_MAX_AGE = 30 * 24 * 3600
+
+
+def _cover_response(data: bytes, request: Request) -> Response:
+    """表紙のJPEGを有効期限と ETag 付きで返す。端末が同じ物を持っていれば 304。"""
+    etag = '"' + hashlib.md5(data).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": f"private, max-age={_COVER_MAX_AGE}"}
+    sent = request.headers.get("if-none-match", "")
+    if sent:
+        tags = [t.strip().removeprefix("W/") for t in sent.split(",")]
+        if etag in tags or "*" in tags:
+            return Response(status_code=304, headers=headers)
+    return Response(data, media_type="image/jpeg", headers=headers)
+
+
 def _cover_get(bid: str) -> bytes | None:
     p = _cover_path(bid)
     return p.read_bytes() if p.exists() else None
@@ -2402,12 +2423,12 @@ def api_connection_info(_: str = Depends(_check_auth)):
     return _connection_info()
 
 @api.get("/api/books/{bid}/cover")
-def book_cover(bid: str, _: str = Depends(_check_auth)):
+def book_cover(bid: str, request: Request, _: str = Depends(_check_auth)):
     """表紙サムネイル JPEG を返す。失敗時はグレー画像を返す（500は出さない）。"""
     _note_user_activity()   # 書棚の閲覧中も背景の表紙プリロードを止めて、表示中の表紙を優先する
     cached = _cover_get(bid)
     if cached:
-        return Response(cached, media_type="image/jpeg")
+        return _cover_response(cached, request)
     info = _books.get(bid)
     if not info:
         return Response(_placeholder_jpeg(), media_type="image/jpeg")
@@ -2422,7 +2443,7 @@ def book_cover(bid: str, _: str = Depends(_check_auth)):
         buf  = io.BytesIO()
         img.save(buf, "JPEG", quality=80)
         _cover_put(bid, buf.getvalue())
-        return Response(buf.getvalue(), media_type="image/jpeg")
+        return _cover_response(buf.getvalue(), request)
     except Exception as e:
         # 同じエラーは1回だけログに出す
         key = f"{type(e).__name__}:{str(e)[:80]}"
