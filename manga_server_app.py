@@ -27,6 +27,7 @@ import threading
 import time
 import webbrowser
 import zipfile
+import collections
 from collections import OrderedDict
 from pathlib import Path
 
@@ -125,11 +126,11 @@ PAGE_CACHE_MAX = 10000
 # ─── 版とサポート期限 ───────────────────────────────────────────────────────────
 # このEXEの版。インストーラー(archive_setup.iss の AppVersion)と必ず揃える。
 # 起動時に GitHub の最新リリースと比べ、古ければ画面とトレイで知らせる。
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 # この版を作った日。リリースのたびに必ず更新する（APP_VERSION と一緒に）。
 # ここから _SUPPORT_GRACE_DAYS 日を過ぎ、support.json でも延長されていなければ、
 # 外部からの直接接続を自動で止める（_evaluate_support 参照）。
-APP_BUILD_DATE = "2026-12-17"
+APP_BUILD_DATE = "2026-12-20"
 
 # ─── Firebase（シグナリング）開発者設定 ─────────────────────────────────────────
 # 設計: 開発者の1プロジェクトを全ユーザー共通の"伝言板"にする。サーバーは匿名認証の
@@ -2803,15 +2804,63 @@ def _dc_response(req_id: int, status: int, content_type: str, body: bytes) -> by
 _DC_CHUNK_SIZE = 49152  # 48KB: 64KB上限に対し8Bフレームヘッダ＋マージンを確保
 
 
-def _dc_send_chunked(channel, resp: bytes) -> None:
-    """_dc_response()の出力を[4B req_id][2B seq][2B total][chunk]の封筒で分割送信する。"""
+def _dc_frames(resp: bytes) -> list[bytes]:
+    """_dc_response()の出力を[4B req_id][2B seq][2B total][chunk]の封筒に分割する。"""
     header_len = struct.unpack(">I", resp[:4])[0]
     header = json.loads(resp[4:4 + header_len])
     req_id = header["id"]
     total = max(1, (len(resp) + _DC_CHUNK_SIZE - 1) // _DC_CHUNK_SIZE)
-    for seq in range(total):
-        chunk = resp[seq * _DC_CHUNK_SIZE: (seq + 1) * _DC_CHUNK_SIZE]
-        channel.send(struct.pack(">IHH", req_id, seq, total) + chunk)
+    return [struct.pack(">IHH", req_id, seq, total)
+            + resp[seq * _DC_CHUNK_SIZE: (seq + 1) * _DC_CHUNK_SIZE]
+            for seq in range(total)]
+
+
+class _DcSender:
+    """1本のデータチャネルへ、複数の返事を分割1つずつ交互に送る。
+
+    以前は返事ごとに全分割を一度に channel.send() していた。チャネルは1本・順序保証
+    なので、全冊リスト(/api/books、約1MB=分割20個超)の直後に頼んだ表紙は、リストが
+    全部届くまで待たされていた（2026-12-20に検証機で実測。LANでも表紙が約4倍遅く、
+    モバイル回線では最初の表紙が1〜3秒空白になる計算）。
+    aiortcは送信待ち(bufferedAmount)からSCTP層へ1メッセージずつしか渡さないので、
+    送信待ちを分割1つ分以下に保ちながら返事を順番に1分割ずつ積めば、小さい表紙は
+    大きな返事の分割の合間に割り込める。アプリは req_id+seq で組み立て直すので
+    届く順が混ざってもよい（アプリ側の変更は不要）。
+    """
+
+    def __init__(self, channel) -> None:
+        self._ch = channel
+        self._jobs: collections.deque[collections.deque[bytes]] = collections.deque()
+        self._low = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        channel.bufferedAmountLowThreshold = _DC_CHUNK_SIZE
+        channel.on("bufferedamountlow", self._low.set)
+
+    def send(self, resp: bytes) -> None:
+        """イベントループ上から呼ぶこと。"""
+        self._jobs.append(collections.deque(_dc_frames(resp)))
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._run())
+
+    async def _run(self) -> None:
+        limit = self._ch.bufferedAmountLowThreshold
+        while self._jobs:
+            if self._ch.readyState != "open":
+                self._jobs.clear()
+                return
+            if self._ch.bufferedAmount > limit:
+                # 送信待ちが減って閾値を下回った瞬間に bufferedamountlow が来る。
+                # 万一取りこぼしても5秒で見直す（切断の検知も兼ねる）。
+                self._low.clear()
+                try:
+                    await asyncio.wait_for(self._low.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            job = self._jobs.popleft()
+            self._ch.send(job.popleft())
+            if job:
+                self._jobs.append(job)
 
 
 def _device_label_for_message(message: bytes | str) -> str:
@@ -3012,6 +3061,7 @@ async def _run_peer_async(session_id: str, offer_sdp: str,
             _log_queue.put_file_only(f"[WebRTC] P2P接続確立: {session_id[:8]}")
             dc_ready.set()
             device_logged = False
+            sender = _DcSender(channel)
 
             @channel.on("message")
             def on_message(message):
@@ -3019,7 +3069,7 @@ async def _run_peer_async(session_id: str, offer_sdp: str,
                     nonlocal device_logged
                     try:
                         resp = await loop.run_in_executor(None, _handle_dc_request, message)
-                        _dc_send_chunked(channel, resp)
+                        sender.send(resp)
                     except Exception as e:
                         _log_queue.put(f"[WebRTC] DCエラー: {e}")
                         return
